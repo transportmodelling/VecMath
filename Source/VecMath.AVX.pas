@@ -909,8 +909,9 @@ end;
 // s, t, nln2 and p never leave registers - the only memory traffic is the
 // input load, the result store, and the L1-resident constant table.
 //
-// Phase 1 (per vector): split x = 2^n*m with m in [sqrt2/2, sqrt2);
-//   s = (m-1)/(m+1) -> YMM0-YMM3,  nln2 = n*ln2 -> YMM4-YMM7.
+// Phase 1 (per vector, each with registers of its own): split x = 2^n*m
+//   with m in [sqrt2/2, sqrt2); s = (m-1)/(m+1) -> YMM0-YMM3,
+//   nln2 = n*ln2 -> YMM4-YMM7.
 // Phase 2 (4-way interleaved): t = s^2; p = g(t) via Horner from the constant
 //   table; result = p*s + nln2 as one FMA - overlapping four dependency
 //   chains so the FMA ports stay busy (see AVX2ExpCore4 for the rationale).
@@ -939,74 +940,75 @@ asm
   SHR   EAX, 2
   JZ    @rest
 @loop4:
-  // Phase 1: reduce vector 0 -> s in YMM0, nln2 in YMM4 (temps YMM12-15)
-  VMOVUPD      YMM12, [RDX]
-  VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [R9+64]
-  VPAND        YMM12, YMM12, [R9]
-  VPOR         YMM12, YMM12, [R9+32]
-  VCMPPD       YMM14, YMM12, [R9+96], 5
-  VMULPD       YMM15, YMM12, [R9+128]
-  VBLENDVPD    YMM12, YMM12, YMM15, YMM14
-  VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [R9+32]
-  VADDPD       YMM12, YMM12, [R9+32]
-  VDIVPD       YMM0,  YMM15, YMM12
-  VEXTRACTF128 XMM14, YMM13, 1
-  VSHUFPS      XMM14, XMM13, XMM14, $88
-  VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM4,  YMM13, [R9+160]
-  // vector 1 -> YMM1 / YMM5
-  VMOVUPD      YMM12, [RDX+32]
-  VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [R9+64]
-  VPAND        YMM12, YMM12, [R9]
-  VPOR         YMM12, YMM12, [R9+32]
-  VCMPPD       YMM14, YMM12, [R9+96], 5
-  VMULPD       YMM15, YMM12, [R9+128]
-  VBLENDVPD    YMM12, YMM12, YMM15, YMM14
-  VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [R9+32]
-  VADDPD       YMM12, YMM12, [R9+32]
-  VDIVPD       YMM1,  YMM15, YMM12
-  VEXTRACTF128 XMM14, YMM13, 1
-  VSHUFPS      XMM14, XMM13, XMM14, $88
-  VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM5,  YMM13, [R9+160]
-  // vector 2 -> YMM2 / YMM6
-  VMOVUPD      YMM12, [RDX+64]
-  VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [R9+64]
-  VPAND        YMM12, YMM12, [R9]
-  VPOR         YMM12, YMM12, [R9+32]
-  VCMPPD       YMM14, YMM12, [R9+96], 5
-  VMULPD       YMM15, YMM12, [R9+128]
-  VBLENDVPD    YMM12, YMM12, YMM15, YMM14
-  VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [R9+32]
-  VADDPD       YMM12, YMM12, [R9+32]
-  VDIVPD       YMM2,  YMM15, YMM12
-  VEXTRACTF128 XMM14, YMM13, 1
-  VSHUFPS      XMM14, XMM13, XMM14, $88
-  VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM6,  YMM13, [R9+160]
-  // vector 3 -> YMM3 / YMM7
-  VMOVUPD      YMM12, [RDX+96]
-  VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [R9+64]
-  VPAND        YMM12, YMM12, [R9]
-  VPOR         YMM12, YMM12, [R9+32]
-  VCMPPD       YMM14, YMM12, [R9+96], 5
-  VMULPD       YMM15, YMM12, [R9+128]
-  VBLENDVPD    YMM12, YMM12, YMM15, YMM14
-  VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [R9+32]
-  VADDPD       YMM12, YMM12, [R9+32]
-  VDIVPD       YMM3,  YMM15, YMM12
-  VEXTRACTF128 XMM14, YMM13, 1
-  VSHUFPS      XMM14, XMM13, XMM14, $88
-  VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM7,  YMM13, [R9+160]
+  // Phase 1: reduce vector k -> s in YMMk, nln2 in YMM(4+k), temps YMM(8+k)
+  // and YMM(12+k). Vector 0:
+  VMOVUPD      YMM0, [RDX]
+  VPSRLQ       YMM4, YMM0, 52
+  VPSUBQ       YMM4, YMM4, [R9+64]
+  VPAND        YMM0, YMM0, [R9]
+  VPOR         YMM0, YMM0, [R9+32]
+  VCMPPD       YMM8, YMM0, [R9+96], 5
+  VMULPD       YMM12, YMM0, [R9+128]
+  VBLENDVPD    YMM0, YMM0, YMM12, YMM8
+  VPSUBQ       YMM4, YMM4, YMM8
+  VSUBPD       YMM12, YMM0, [R9+32]
+  VADDPD       YMM0, YMM0, [R9+32]
+  VDIVPD       YMM0, YMM12, YMM0
+  VEXTRACTF128 XMM8, YMM4, 1
+  VSHUFPS      XMM8, XMM4, XMM8, $88
+  VCVTDQ2PD    YMM4, XMM8
+  VMULPD       YMM4, YMM4, [R9+160]
+  // vector 1
+  VMOVUPD      YMM1, [RDX+32]
+  VPSRLQ       YMM5, YMM1, 52
+  VPSUBQ       YMM5, YMM5, [R9+64]
+  VPAND        YMM1, YMM1, [R9]
+  VPOR         YMM1, YMM1, [R9+32]
+  VCMPPD       YMM9, YMM1, [R9+96], 5
+  VMULPD       YMM13, YMM1, [R9+128]
+  VBLENDVPD    YMM1, YMM1, YMM13, YMM9
+  VPSUBQ       YMM5, YMM5, YMM9
+  VSUBPD       YMM13, YMM1, [R9+32]
+  VADDPD       YMM1, YMM1, [R9+32]
+  VDIVPD       YMM1, YMM13, YMM1
+  VEXTRACTF128 XMM9, YMM5, 1
+  VSHUFPS      XMM9, XMM5, XMM9, $88
+  VCVTDQ2PD    YMM5, XMM9
+  VMULPD       YMM5, YMM5, [R9+160]
+  // vector 2
+  VMOVUPD      YMM2, [RDX+64]
+  VPSRLQ       YMM6, YMM2, 52
+  VPSUBQ       YMM6, YMM6, [R9+64]
+  VPAND        YMM2, YMM2, [R9]
+  VPOR         YMM2, YMM2, [R9+32]
+  VCMPPD       YMM10, YMM2, [R9+96], 5
+  VMULPD       YMM14, YMM2, [R9+128]
+  VBLENDVPD    YMM2, YMM2, YMM14, YMM10
+  VPSUBQ       YMM6, YMM6, YMM10
+  VSUBPD       YMM14, YMM2, [R9+32]
+  VADDPD       YMM2, YMM2, [R9+32]
+  VDIVPD       YMM2, YMM14, YMM2
+  VEXTRACTF128 XMM10, YMM6, 1
+  VSHUFPS      XMM10, XMM6, XMM10, $88
+  VCVTDQ2PD    YMM6, XMM10
+  VMULPD       YMM6, YMM6, [R9+160]
+  // vector 3
+  VMOVUPD      YMM3, [RDX+96]
+  VPSRLQ       YMM7, YMM3, 52
+  VPSUBQ       YMM7, YMM7, [R9+64]
+  VPAND        YMM3, YMM3, [R9]
+  VPOR         YMM3, YMM3, [R9+32]
+  VCMPPD       YMM11, YMM3, [R9+96], 5
+  VMULPD       YMM15, YMM3, [R9+128]
+  VBLENDVPD    YMM3, YMM3, YMM15, YMM11
+  VPSUBQ       YMM7, YMM7, YMM11
+  VSUBPD       YMM15, YMM3, [R9+32]
+  VADDPD       YMM3, YMM3, [R9+32]
+  VDIVPD       YMM3, YMM15, YMM3
+  VEXTRACTF128 XMM11, YMM7, 1
+  VSHUFPS      XMM11, XMM7, XMM11, $88
+  VCVTDQ2PD    YMM7, XMM11
+  VMULPD       YMM7, YMM7, [R9+160]
   // Phase 2: t = s^2 (YMM8-11), p = Horner(t) (YMM12-15), 4-way
   VMULPD       YMM8,  YMM0, YMM0
   VMULPD       YMM9,  YMM1, YMM1
