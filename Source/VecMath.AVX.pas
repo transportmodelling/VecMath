@@ -42,6 +42,49 @@ type
   // All basic ops are inherited from TVectorMathAVX.
   TVectorMathAVX2 = class(TVectorMathAVX)
   {$IF DEFINED(MSWINDOWS) AND DEFINED(CPUX64)}
+  strict private
+    // The constant tables of the fused kernels. Each value is broadcast to the
+    // four lanes of a row, so that a row serves directly as a 256-bit memory
+    // operand (AVX2 has no embedded broadcast - that arrived with AVX-512).
+    // Row k lives at byte offset k*32.
+    const
+      // Horner coefficients for exp(r) = 1 + r + r^2/2! + ... + r^12/12!, those
+      // of TVectorMath.ExpPolynomial, evaluated outermost to innermost:
+      //   p = r*c[0]+c[1]; p = r*p+c[2]; ... ; p = r*p+c[11]; p = r*p+c[11]
+      // c[11] = 1.0 is reused for the final two steps (x^1 and x^0 terms).
+      EXP_HORNER_C4: array[0..47] of Double = (
+        1.0/479001600.0, 1.0/479001600.0, 1.0/479001600.0, 1.0/479001600.0, // c0
+        1.0/39916800.0,  1.0/39916800.0,  1.0/39916800.0,  1.0/39916800.0,  // c1
+        1.0/3628800.0,   1.0/3628800.0,   1.0/3628800.0,   1.0/3628800.0,   // c2
+        1.0/362880.0,    1.0/362880.0,    1.0/362880.0,    1.0/362880.0,    // c3
+        1.0/40320.0,     1.0/40320.0,     1.0/40320.0,     1.0/40320.0,     // c4
+        1.0/5040.0,      1.0/5040.0,      1.0/5040.0,      1.0/5040.0,      // c5
+        1.0/720.0,       1.0/720.0,       1.0/720.0,       1.0/720.0,       // c6
+        1.0/120.0,       1.0/120.0,       1.0/120.0,       1.0/120.0,       // c7
+        1.0/24.0,        1.0/24.0,        1.0/24.0,        1.0/24.0,        // c8
+        1.0/6.0,         1.0/6.0,         1.0/6.0,         1.0/6.0,         // c9
+        0.5,             0.5,             0.5,             0.5,             // c10
+        1.0,             1.0,             1.0,             1.0              // c11
+      );
+      // The constants of the ln reduction and the coefficients of
+      // g(t) = 2 + 2t/3 + ... + 2t^7/15, those of TVectorMath.LogPolynomial,
+      // outermost first, as IEEE 754 bit patterns
+      LOG_CONST_C4: array[0..55] of UInt64 = (
+        $000FFFFFFFFFFFFF, $000FFFFFFFFFFFFF, $000FFFFFFFFFFFFF, $000FFFFFFFFFFFFF, // mantissa mask
+        $3FF0000000000000, $3FF0000000000000, $3FF0000000000000, $3FF0000000000000, // 1.0, also the exponent OR mask
+        1023,              1023,              1023,              1023,              // exponent bias (int64)
+        $3FF6A09E667F3BCD, $3FF6A09E667F3BCD, $3FF6A09E667F3BCD, $3FF6A09E667F3BCD, // sqrt(2)
+        $3FE0000000000000, $3FE0000000000000, $3FE0000000000000, $3FE0000000000000, // 0.5
+        $3FE62E42FEFA39EF, $3FE62E42FEFA39EF, $3FE62E42FEFA39EF, $3FE62E42FEFA39EF, // ln(2)
+        $3FC1111111111111, $3FC1111111111111, $3FC1111111111111, $3FC1111111111111, // c0 = 2/15
+        $3FC3B13B13B13B14, $3FC3B13B13B13B14, $3FC3B13B13B13B14, $3FC3B13B13B13B14, // c1 = 2/13
+        $3FC745D1745D1746, $3FC745D1745D1746, $3FC745D1745D1746, $3FC745D1745D1746, // c2 = 2/11
+        $3FCC71C71C71C71C, $3FCC71C71C71C71C, $3FCC71C71C71C71C, $3FCC71C71C71C71C, // c3 = 2/9
+        $3FD2492492492492, $3FD2492492492492, $3FD2492492492492, $3FD2492492492492, // c4 = 2/7
+        $3FD999999999999A, $3FD999999999999A, $3FD999999999999A, $3FD999999999999A, // c5 = 2/5
+        $3FE5555555555555, $3FE5555555555555, $3FE5555555555555, $3FE5555555555555, // c6 = 2/3
+        $4000000000000000, $4000000000000000, $4000000000000000, $4000000000000000  // c7 = 2.0
+      );
   strict protected
     // Fused exp/ln pipelines: reduce -> Horner (-> reconstruct) in a single asm
     // loop with all intermediates register-resident.
@@ -640,30 +683,6 @@ end;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// Horner coefficients for exp(r) = 1 + r + r^2/2! + ... + r^12/12!, those of
-// TVectorMath.ExpPolynomial, evaluated outermost to innermost:
-//   p = r*c[0]+c[1]; p = r*p+c[2]; ... ; p = r*p+c[11]; p = r*p+c[11]
-// c[11] = 1.0 is reused for the final two steps (x^1 and x^0 terms).
-// Pre-broadcast: row k holds c[k] in all four lanes so a row can be used
-// directly as a 256-bit FMA memory operand (AVX2 has no embedded broadcast -
-// that arrived with AVX-512). Row k lives at byte offset k*32.
-
-const
-  EXP_HORNER_C4: array[0..47] of Double = (
-    1.0/479001600.0, 1.0/479001600.0, 1.0/479001600.0, 1.0/479001600.0, // c0
-    1.0/39916800.0,  1.0/39916800.0,  1.0/39916800.0,  1.0/39916800.0,  // c1
-    1.0/3628800.0,   1.0/3628800.0,   1.0/3628800.0,   1.0/3628800.0,   // c2
-    1.0/362880.0,    1.0/362880.0,    1.0/362880.0,    1.0/362880.0,    // c3
-    1.0/40320.0,     1.0/40320.0,     1.0/40320.0,     1.0/40320.0,     // c4
-    1.0/5040.0,      1.0/5040.0,      1.0/5040.0,      1.0/5040.0,      // c5
-    1.0/720.0,       1.0/720.0,       1.0/720.0,       1.0/720.0,       // c6
-    1.0/120.0,       1.0/120.0,       1.0/120.0,       1.0/120.0,       // c7
-    1.0/24.0,        1.0/24.0,        1.0/24.0,        1.0/24.0,        // c8
-    1.0/6.0,         1.0/6.0,         1.0/6.0,         1.0/6.0,         // c9
-    0.5,             0.5,             0.5,             0.5,             // c10
-    1.0,             1.0,             1.0,             1.0              // c11
-  );
-
 // Fused AVX2+FMA exp pipeline: range reduction, Horner polynomial and
 // 2^n reconstruction in one loop, 4 vectors (16 doubles) per iteration.
 // r, n and p never leave registers - the only memory traffic is the input
@@ -896,17 +915,14 @@ end;
 //   table; result = p*s + nln2 as one FMA - overlapping four dependency
 //   chains so the FMA ports stay busy (see AVX2ExpCore4 for the rationale).
 //
-// Constants and coefficients are hardcoded (IEEE 754 hex - no extra pointer
-// parameter, so this works correctly in both Debug and Release builds) and
-// broadcast into a stack-built table of 14 rows at entry.
-//
-// Win64: RCX=QuadCount  RDX=X  R8=Res
-// Stack: [RSP+8..167] XMM6-XMM15 saves, [RSP+168..615] constant table.
-Procedure AVX2LogCore4(QuadCount: Integer; X, Res: PDouble);
+// Win64: RCX=QuadCount  RDX=X  R8=Res  R9=C4 (pointer to LOG_CONST_C4)
+// C4 rows: [R9] mantissa mask, [R9+32] 1.0, [R9+64] exponent bias,
+// [R9+96] sqrt(2), [R9+128] 0.5, [R9+160] ln(2), [R9+192..416] c0..c7.
+Procedure AVX2LogCore4(QuadCount: Integer; X, Res: PDouble; C4: PUInt64);
 asm
   TEST  ECX, ECX
   JLE   @done
-  SUB   RSP, 616
+  SUB   RSP, 168
   // Save non-volatile XMM6-XMM15 (Win64 ABI: lower 128-bit halves)
   MOVDQU [RSP+8],   XMM6
   MOVDQU [RSP+24],  XMM7
@@ -918,63 +934,6 @@ asm
   MOVDQU [RSP+120], XMM13
   MOVDQU [RSP+136], XMM14
   MOVDQU [RSP+152], XMM15
-  // Build the broadcast constant table.
-  MOV    RAX, $000FFFFFFFFFFFFF   // [RSP+168] mantissa mask
-  VMOVQ  XMM0, RAX
-  VPBROADCASTQ YMM0, XMM0
-  VMOVUPD [RSP+168], YMM0
-  MOV    RAX, $3FF0000000000000   // [RSP+200] 1.0 (exponent OR mask and float)
-  VMOVQ  XMM0, RAX
-  VPBROADCASTQ YMM0, XMM0
-  VMOVUPD [RSP+200], YMM0
-  MOV    RAX, 1023                // [RSP+232] exponent bias (int64)
-  VMOVQ  XMM0, RAX
-  VPBROADCASTQ YMM0, XMM0
-  VMOVUPD [RSP+232], YMM0
-  MOV    RAX, $3FF6A09E667F3BCD   // [RSP+264] sqrt(2)
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+264], YMM0
-  MOV    RAX, $3FE0000000000000   // [RSP+296] 0.5
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+296], YMM0
-  MOV    RAX, $3FE62E42FEFA39EF   // [RSP+328] ln(2)
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+328], YMM0
-  MOV    RAX, $3FC1111111111111   // [RSP+360] c0 = 2/15
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+360], YMM0
-  MOV    RAX, $3FC3B13B13B13B14   // [RSP+392] c1 = 2/13
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+392], YMM0
-  MOV    RAX, $3FC745D1745D1746   // [RSP+424] c2 = 2/11
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+424], YMM0
-  MOV    RAX, $3FCC71C71C71C71C   // [RSP+456] c3 = 2/9
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+456], YMM0
-  MOV    RAX, $3FD2492492492492   // [RSP+488] c4 = 2/7
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+488], YMM0
-  MOV    RAX, $3FD999999999999A   // [RSP+520] c5 = 2/5
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+520], YMM0
-  MOV    RAX, $3FE5555555555555   // [RSP+552] c6 = 2/3
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+552], YMM0
-  MOV    RAX, $4000000000000000   // [RSP+584] c7 = 2.0
-  VMOVQ  XMM0, RAX
-  VBROADCASTSD YMM0, XMM0
-  VMOVUPD [RSP+584], YMM0
   // 4-quad groups (16 doubles per iteration)
   MOV   EAX, ECX
   SHR   EAX, 2
@@ -983,108 +942,108 @@ asm
   // Phase 1: reduce vector 0 -> s in YMM0, nln2 in YMM4 (temps YMM12-15)
   VMOVUPD      YMM12, [RDX]
   VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [RSP+232]
-  VPAND        YMM12, YMM12, [RSP+168]
-  VPOR         YMM12, YMM12, [RSP+200]
-  VCMPPD       YMM14, YMM12, [RSP+264], 5
-  VMULPD       YMM15, YMM12, [RSP+296]
+  VPSUBQ       YMM13, YMM13, [R9+64]
+  VPAND        YMM12, YMM12, [R9]
+  VPOR         YMM12, YMM12, [R9+32]
+  VCMPPD       YMM14, YMM12, [R9+96], 5
+  VMULPD       YMM15, YMM12, [R9+128]
   VBLENDVPD    YMM12, YMM12, YMM15, YMM14
   VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [RSP+200]
-  VADDPD       YMM12, YMM12, [RSP+200]
+  VSUBPD       YMM15, YMM12, [R9+32]
+  VADDPD       YMM12, YMM12, [R9+32]
   VDIVPD       YMM0,  YMM15, YMM12
   VEXTRACTF128 XMM14, YMM13, 1
   VSHUFPS      XMM14, XMM13, XMM14, $88
   VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM4,  YMM13, [RSP+328]
+  VMULPD       YMM4,  YMM13, [R9+160]
   // vector 1 -> YMM1 / YMM5
   VMOVUPD      YMM12, [RDX+32]
   VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [RSP+232]
-  VPAND        YMM12, YMM12, [RSP+168]
-  VPOR         YMM12, YMM12, [RSP+200]
-  VCMPPD       YMM14, YMM12, [RSP+264], 5
-  VMULPD       YMM15, YMM12, [RSP+296]
+  VPSUBQ       YMM13, YMM13, [R9+64]
+  VPAND        YMM12, YMM12, [R9]
+  VPOR         YMM12, YMM12, [R9+32]
+  VCMPPD       YMM14, YMM12, [R9+96], 5
+  VMULPD       YMM15, YMM12, [R9+128]
   VBLENDVPD    YMM12, YMM12, YMM15, YMM14
   VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [RSP+200]
-  VADDPD       YMM12, YMM12, [RSP+200]
+  VSUBPD       YMM15, YMM12, [R9+32]
+  VADDPD       YMM12, YMM12, [R9+32]
   VDIVPD       YMM1,  YMM15, YMM12
   VEXTRACTF128 XMM14, YMM13, 1
   VSHUFPS      XMM14, XMM13, XMM14, $88
   VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM5,  YMM13, [RSP+328]
+  VMULPD       YMM5,  YMM13, [R9+160]
   // vector 2 -> YMM2 / YMM6
   VMOVUPD      YMM12, [RDX+64]
   VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [RSP+232]
-  VPAND        YMM12, YMM12, [RSP+168]
-  VPOR         YMM12, YMM12, [RSP+200]
-  VCMPPD       YMM14, YMM12, [RSP+264], 5
-  VMULPD       YMM15, YMM12, [RSP+296]
+  VPSUBQ       YMM13, YMM13, [R9+64]
+  VPAND        YMM12, YMM12, [R9]
+  VPOR         YMM12, YMM12, [R9+32]
+  VCMPPD       YMM14, YMM12, [R9+96], 5
+  VMULPD       YMM15, YMM12, [R9+128]
   VBLENDVPD    YMM12, YMM12, YMM15, YMM14
   VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [RSP+200]
-  VADDPD       YMM12, YMM12, [RSP+200]
+  VSUBPD       YMM15, YMM12, [R9+32]
+  VADDPD       YMM12, YMM12, [R9+32]
   VDIVPD       YMM2,  YMM15, YMM12
   VEXTRACTF128 XMM14, YMM13, 1
   VSHUFPS      XMM14, XMM13, XMM14, $88
   VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM6,  YMM13, [RSP+328]
+  VMULPD       YMM6,  YMM13, [R9+160]
   // vector 3 -> YMM3 / YMM7
   VMOVUPD      YMM12, [RDX+96]
   VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [RSP+232]
-  VPAND        YMM12, YMM12, [RSP+168]
-  VPOR         YMM12, YMM12, [RSP+200]
-  VCMPPD       YMM14, YMM12, [RSP+264], 5
-  VMULPD       YMM15, YMM12, [RSP+296]
+  VPSUBQ       YMM13, YMM13, [R9+64]
+  VPAND        YMM12, YMM12, [R9]
+  VPOR         YMM12, YMM12, [R9+32]
+  VCMPPD       YMM14, YMM12, [R9+96], 5
+  VMULPD       YMM15, YMM12, [R9+128]
   VBLENDVPD    YMM12, YMM12, YMM15, YMM14
   VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [RSP+200]
-  VADDPD       YMM12, YMM12, [RSP+200]
+  VSUBPD       YMM15, YMM12, [R9+32]
+  VADDPD       YMM12, YMM12, [R9+32]
   VDIVPD       YMM3,  YMM15, YMM12
   VEXTRACTF128 XMM14, YMM13, 1
   VSHUFPS      XMM14, XMM13, XMM14, $88
   VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM7,  YMM13, [RSP+328]
+  VMULPD       YMM7,  YMM13, [R9+160]
   // Phase 2: t = s^2 (YMM8-11), p = Horner(t) (YMM12-15), 4-way
   VMULPD       YMM8,  YMM0, YMM0
   VMULPD       YMM9,  YMM1, YMM1
   VMULPD       YMM10, YMM2, YMM2
   VMULPD       YMM11, YMM3, YMM3
-  VMULPD       YMM12, YMM8,  [RSP+360]
-  VMULPD       YMM13, YMM9,  [RSP+360]
-  VMULPD       YMM14, YMM10, [RSP+360]
-  VMULPD       YMM15, YMM11, [RSP+360]
-  VADDPD       YMM12, YMM12, [RSP+392]
-  VADDPD       YMM13, YMM13, [RSP+392]
-  VADDPD       YMM14, YMM14, [RSP+392]
-  VADDPD       YMM15, YMM15, [RSP+392]
-  VFMADD213PD  YMM12, YMM8,  [RSP+424]
-  VFMADD213PD  YMM13, YMM9,  [RSP+424]
-  VFMADD213PD  YMM14, YMM10, [RSP+424]
-  VFMADD213PD  YMM15, YMM11, [RSP+424]
-  VFMADD213PD  YMM12, YMM8,  [RSP+456]
-  VFMADD213PD  YMM13, YMM9,  [RSP+456]
-  VFMADD213PD  YMM14, YMM10, [RSP+456]
-  VFMADD213PD  YMM15, YMM11, [RSP+456]
-  VFMADD213PD  YMM12, YMM8,  [RSP+488]
-  VFMADD213PD  YMM13, YMM9,  [RSP+488]
-  VFMADD213PD  YMM14, YMM10, [RSP+488]
-  VFMADD213PD  YMM15, YMM11, [RSP+488]
-  VFMADD213PD  YMM12, YMM8,  [RSP+520]
-  VFMADD213PD  YMM13, YMM9,  [RSP+520]
-  VFMADD213PD  YMM14, YMM10, [RSP+520]
-  VFMADD213PD  YMM15, YMM11, [RSP+520]
-  VFMADD213PD  YMM12, YMM8,  [RSP+552]
-  VFMADD213PD  YMM13, YMM9,  [RSP+552]
-  VFMADD213PD  YMM14, YMM10, [RSP+552]
-  VFMADD213PD  YMM15, YMM11, [RSP+552]
-  VFMADD213PD  YMM12, YMM8,  [RSP+584]
-  VFMADD213PD  YMM13, YMM9,  [RSP+584]
-  VFMADD213PD  YMM14, YMM10, [RSP+584]
-  VFMADD213PD  YMM15, YMM11, [RSP+584]
+  VMULPD       YMM12, YMM8,  [R9+192]
+  VMULPD       YMM13, YMM9,  [R9+192]
+  VMULPD       YMM14, YMM10, [R9+192]
+  VMULPD       YMM15, YMM11, [R9+192]
+  VADDPD       YMM12, YMM12, [R9+224]
+  VADDPD       YMM13, YMM13, [R9+224]
+  VADDPD       YMM14, YMM14, [R9+224]
+  VADDPD       YMM15, YMM15, [R9+224]
+  VFMADD213PD  YMM12, YMM8,  [R9+256]
+  VFMADD213PD  YMM13, YMM9,  [R9+256]
+  VFMADD213PD  YMM14, YMM10, [R9+256]
+  VFMADD213PD  YMM15, YMM11, [R9+256]
+  VFMADD213PD  YMM12, YMM8,  [R9+288]
+  VFMADD213PD  YMM13, YMM9,  [R9+288]
+  VFMADD213PD  YMM14, YMM10, [R9+288]
+  VFMADD213PD  YMM15, YMM11, [R9+288]
+  VFMADD213PD  YMM12, YMM8,  [R9+320]
+  VFMADD213PD  YMM13, YMM9,  [R9+320]
+  VFMADD213PD  YMM14, YMM10, [R9+320]
+  VFMADD213PD  YMM15, YMM11, [R9+320]
+  VFMADD213PD  YMM12, YMM8,  [R9+352]
+  VFMADD213PD  YMM13, YMM9,  [R9+352]
+  VFMADD213PD  YMM14, YMM10, [R9+352]
+  VFMADD213PD  YMM15, YMM11, [R9+352]
+  VFMADD213PD  YMM12, YMM8,  [R9+384]
+  VFMADD213PD  YMM13, YMM9,  [R9+384]
+  VFMADD213PD  YMM14, YMM10, [R9+384]
+  VFMADD213PD  YMM15, YMM11, [R9+384]
+  VFMADD213PD  YMM12, YMM8,  [R9+416]
+  VFMADD213PD  YMM13, YMM9,  [R9+416]
+  VFMADD213PD  YMM14, YMM10, [R9+416]
+  VFMADD213PD  YMM15, YMM11, [R9+416]
   // result = p*s + nln2
   VFMADD213PD  YMM12, YMM0, YMM4
   VFMADD213PD  YMM13, YMM1, YMM5
@@ -1105,29 +1064,29 @@ asm
 @loop1:
   VMOVUPD      YMM12, [RDX]
   VPSRLQ       YMM13, YMM12, 52
-  VPSUBQ       YMM13, YMM13, [RSP+232]
-  VPAND        YMM12, YMM12, [RSP+168]
-  VPOR         YMM12, YMM12, [RSP+200]
-  VCMPPD       YMM14, YMM12, [RSP+264], 5
-  VMULPD       YMM15, YMM12, [RSP+296]
+  VPSUBQ       YMM13, YMM13, [R9+64]
+  VPAND        YMM12, YMM12, [R9]
+  VPOR         YMM12, YMM12, [R9+32]
+  VCMPPD       YMM14, YMM12, [R9+96], 5
+  VMULPD       YMM15, YMM12, [R9+128]
   VBLENDVPD    YMM12, YMM12, YMM15, YMM14
   VPSUBQ       YMM13, YMM13, YMM14
-  VSUBPD       YMM15, YMM12, [RSP+200]
-  VADDPD       YMM12, YMM12, [RSP+200]
+  VSUBPD       YMM15, YMM12, [R9+32]
+  VADDPD       YMM12, YMM12, [R9+32]
   VDIVPD       YMM0,  YMM15, YMM12
   VEXTRACTF128 XMM14, YMM13, 1
   VSHUFPS      XMM14, XMM13, XMM14, $88
   VCVTDQ2PD    YMM13, XMM14
-  VMULPD       YMM4,  YMM13, [RSP+328]
+  VMULPD       YMM4,  YMM13, [R9+160]
   VMULPD       YMM8,  YMM0, YMM0
-  VMULPD       YMM12, YMM8, [RSP+360]
-  VADDPD       YMM12, YMM12, [RSP+392]
-  VFMADD213PD  YMM12, YMM8, [RSP+424]
-  VFMADD213PD  YMM12, YMM8, [RSP+456]
-  VFMADD213PD  YMM12, YMM8, [RSP+488]
-  VFMADD213PD  YMM12, YMM8, [RSP+520]
-  VFMADD213PD  YMM12, YMM8, [RSP+552]
-  VFMADD213PD  YMM12, YMM8, [RSP+584]
+  VMULPD       YMM12, YMM8, [R9+192]
+  VADDPD       YMM12, YMM12, [R9+224]
+  VFMADD213PD  YMM12, YMM8, [R9+256]
+  VFMADD213PD  YMM12, YMM8, [R9+288]
+  VFMADD213PD  YMM12, YMM8, [R9+320]
+  VFMADD213PD  YMM12, YMM8, [R9+352]
+  VFMADD213PD  YMM12, YMM8, [R9+384]
+  VFMADD213PD  YMM12, YMM8, [R9+416]
   VFMADD213PD  YMM12, YMM0, YMM4
   VMOVUPD      [R8], YMM12
   ADD   RDX, 32
@@ -1145,7 +1104,7 @@ asm
   MOVDQU XMM13, [RSP+120]
   MOVDQU XMM14, [RSP+136]
   MOVDQU XMM15, [RSP+152]
-  ADD   RSP, 616
+  ADD   RSP, 168
 @done:
   VZEROUPPER
 end;
@@ -1158,7 +1117,7 @@ var
   TailNLn2: Double;
 begin
   if Count >= 4 then
-    AVX2LogCore4(Count shr 2, X, Res);
+    AVX2LogCore4(Count shr 2, X, Res, @LOG_CONST_C4[0]);
   for I := Count - (Count and 3) to Count - 1 do
   begin
     var TailS := LogReduction(X[I], TailNLn2);
