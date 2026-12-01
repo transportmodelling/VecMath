@@ -700,20 +700,22 @@ end;
 //            YMM12 = LOG2E, YMM13 = LN2HI, YMM14 = LN2LO, YMM15 = 1023.
 Procedure AVX2ExpCore4(QuadCount: Integer; V, Res, C4: PDouble);
 asm
+  // The prologue saves and the epilogue restores the lower halves of the
+  // non-volatile XMM6-XMM15 (Win64 ABI). The epilogue runs after the final
+  // VZEROUPPER, so its SSE restores find the upper halves clean: an SSE
+  // instruction while they are dirty costs a P-core some 100 ns per call.
+  .SAVENV XMM6
+  .SAVENV XMM7
+  .SAVENV XMM8
+  .SAVENV XMM9
+  .SAVENV XMM10
+  .SAVENV XMM11
+  .SAVENV XMM12
+  .SAVENV XMM13
+  .SAVENV XMM14
+  .SAVENV XMM15
   TEST  ECX, ECX
   JLE   @done
-  // Save non-volatile XMM6-XMM15 (Win64 ABI: lower 128-bit halves)
-  SUB   RSP, 168
-  MOVDQU [RSP+8],   XMM6
-  MOVDQU [RSP+24],  XMM7
-  MOVDQU [RSP+40],  XMM8
-  MOVDQU [RSP+56],  XMM9
-  MOVDQU [RSP+72],  XMM10
-  MOVDQU [RSP+88],  XMM11
-  MOVDQU [RSP+104], XMM12
-  MOVDQU [RSP+120], XMM13
-  MOVDQU [RSP+136], XMM14
-  MOVDQU [RSP+152], XMM15
   // Loop-invariant constants
   MOV    RAX, $3FF71547652B82FE   // LOG2E = 1/ln(2)
   VMOVQ  XMM12, RAX
@@ -841,7 +843,7 @@ asm
 @rest:
   // Remaining 0-3 quads, one vector at a time (same pipeline)
   AND   ECX, 3
-  JZ    @restore
+  JZ    @done
 @loop1:
   VMOVUPD      YMM0, [RDX]
   VMULPD       YMM8, YMM0, YMM12
@@ -871,18 +873,6 @@ asm
   ADD   R8,  32
   DEC   ECX
   JNZ   @loop1
-@restore:
-  MOVDQU XMM6,  [RSP+8]
-  MOVDQU XMM7,  [RSP+24]
-  MOVDQU XMM8,  [RSP+40]
-  MOVDQU XMM9,  [RSP+56]
-  MOVDQU XMM10, [RSP+72]
-  MOVDQU XMM11, [RSP+88]
-  MOVDQU XMM12, [RSP+104]
-  MOVDQU XMM13, [RSP+120]
-  MOVDQU XMM14, [RSP+136]
-  MOVDQU XMM15, [RSP+152]
-  ADD   RSP, 168
 @done:
   VZEROUPPER
 end;
@@ -921,20 +911,22 @@ end;
 // [R9+96] sqrt(2), [R9+128] 0.5, [R9+160] ln(2), [R9+192..416] c0..c7.
 Procedure AVX2LogCore4(QuadCount: Integer; X, Res: PDouble; C4: PUInt64);
 asm
+  // The prologue saves and the epilogue restores the lower halves of the
+  // non-volatile XMM6-XMM15 (Win64 ABI). The epilogue runs after the final
+  // VZEROUPPER, so its SSE restores find the upper halves clean: an SSE
+  // instruction while they are dirty costs a P-core some 100 ns per call.
+  .SAVENV XMM6
+  .SAVENV XMM7
+  .SAVENV XMM8
+  .SAVENV XMM9
+  .SAVENV XMM10
+  .SAVENV XMM11
+  .SAVENV XMM12
+  .SAVENV XMM13
+  .SAVENV XMM14
+  .SAVENV XMM15
   TEST  ECX, ECX
   JLE   @done
-  SUB   RSP, 168
-  // Save non-volatile XMM6-XMM15 (Win64 ABI: lower 128-bit halves)
-  MOVDQU [RSP+8],   XMM6
-  MOVDQU [RSP+24],  XMM7
-  MOVDQU [RSP+40],  XMM8
-  MOVDQU [RSP+56],  XMM9
-  MOVDQU [RSP+72],  XMM10
-  MOVDQU [RSP+88],  XMM11
-  MOVDQU [RSP+104], XMM12
-  MOVDQU [RSP+120], XMM13
-  MOVDQU [RSP+136], XMM14
-  MOVDQU [RSP+152], XMM15
   // 4-quad groups (16 doubles per iteration)
   MOV   EAX, ECX
   SHR   EAX, 2
@@ -1062,7 +1054,7 @@ asm
 @rest:
   // Remaining 0-3 quads, one vector at a time (same pipeline)
   AND   ECX, 3
-  JZ    @restore
+  JZ    @done
 @loop1:
   VMOVUPD      YMM12, [RDX]
   VPSRLQ       YMM13, YMM12, 52
@@ -1095,18 +1087,6 @@ asm
   ADD   R8,  32
   DEC   ECX
   JNZ   @loop1
-@restore:
-  MOVDQU XMM6,  [RSP+8]
-  MOVDQU XMM7,  [RSP+24]
-  MOVDQU XMM8,  [RSP+40]
-  MOVDQU XMM9,  [RSP+56]
-  MOVDQU XMM10, [RSP+72]
-  MOVDQU XMM11, [RSP+88]
-  MOVDQU XMM12, [RSP+104]
-  MOVDQU XMM13, [RSP+120]
-  MOVDQU XMM14, [RSP+136]
-  MOVDQU XMM15, [RSP+152]
-  ADD   RSP, 168
 @done:
   VZEROUPPER
 end;
